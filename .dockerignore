@@ -39,6 +39,8 @@ metrics/
 # Environment
 .env
 .env.local
+.env.prod
+.env.*.local
 
 # Git
 .git/

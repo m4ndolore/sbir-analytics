@@ -1,0 +1,191 @@
+# Production Docker Compose Configuration for SBIR ETL Pipeline
+#
+# Optimized for cheap cloud deployment (DigitalOcean $6-12/month droplet)
+#
+# Features:
+# - Reduced resource limits for cost optimization
+# - Persistent volumes for data safety
+# - Automatic restarts
+# - Health checks
+# - Production-ready security settings
+#
+# Prerequisites:
+# - 2GB+ RAM recommended (minimum 1GB)
+# - 2GB+ disk space
+# - Docker and Docker Compose installed
+#
+# Usage:
+#   docker compose -f docker-compose.prod.yml up -d
+#
+# Environment Variables (set in .env.prod):
+#   - NEO4J_PASSWORD: Strong password for Neo4j
+#   - DAGSTER_PORT: Port for Dagster UI (default: 3000)
+#   - All other app-specific env vars
+
+version: '3.8'
+
+x-common-environment: &common-environment
+  ENVIRONMENT: production
+  PYTHONPATH: /app
+  PYTHONUNBUFFERED: 1
+  # Neo4j connection settings
+  NEO4J_URI: bolt://neo4j:7687
+  NEO4J_USER: ${NEO4J_USER:-neo4j}
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+  # Data storage
+  SBIR_ETL__DATA_DIR: /app/data
+  SBIR_ETL__S3_BUCKET: ${SBIR_ETL__S3_BUCKET:-}
+
+x-healthcheck-neo4j: &healthcheck-neo4j
+  test:
+    - "CMD-SHELL"
+    - "cypher-shell -u ${NEO4J_USER:-neo4j} -p ${NEO4J_PASSWORD} 'RETURN 1' >/dev/null 2>&1 || exit 1"
+  interval: 30s
+  timeout: 10s
+  retries: 5
+  start_period: 30s
+
+x-healthcheck-dagster: &healthcheck-dagster
+  test:
+    - "CMD-SHELL"
+    - "curl -fsS --max-time 5 http://localhost:3000/server_info || exit 1"
+  interval: 30s
+  timeout: 5s
+  retries: 5
+  start_period: 30s
+
+# Optimized resource limits for cheap cloud (1-2GB RAM total)
+x-resource-limits-neo4j: &resource-limits-neo4j
+  deploy:
+    resources:
+      limits:
+        memory: 800M
+        cpus: '0.5'
+      reservations:
+        memory: 512M
+        cpus: '0.25'
+
+x-resource-limits-dagster: &resource-limits-dagster
+  deploy:
+    resources:
+      limits:
+        memory: 1G
+        cpus: '0.75'
+      reservations:
+        memory: 512M
+        cpus: '0.25'
+
+services:
+  # =============================================================================
+  # Neo4j Database Service
+  # =============================================================================
+  neo4j:
+    image: neo4j:5.20.0
+    container_name: sbir-neo4j-prod
+    environment:
+      - NEO4J_AUTH=${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD}
+      - NEO4J_ACCEPT_LICENSE_AGREEMENT=yes
+      - NEO4J_PLUGINS=["apoc"]
+      # Optimized for 512-800MB memory allocation
+      - NEO4J_server_memory_heap_max__size=512M
+      - NEO4J_server_memory_heap_initial__size=256M
+      - NEO4J_server_memory_pagecache_size=128M
+      - NEO4J_db_logs_query_enabled=OFF
+      # Security settings
+      - NEO4J_dbms_security_auth__enabled=true
+      - NEO4J_dbms_connector_bolt_listen__address=0.0.0.0:7687
+      - NEO4J_dbms_connector_http_listen__address=0.0.0.0:7474
+    ports:
+      - "${NEO4J_HTTP_PORT:-7474}:7474"
+      - "${NEO4J_BOLT_PORT:-7687}:7687"
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_import:/var/lib/neo4j/import
+    networks:
+      - sbir-network
+    healthcheck: *healthcheck-neo4j
+    restart: unless-stopped
+    <<: *resource-limits-neo4j
+
+  # =============================================================================
+  # Dagster Webserver Service
+  # =============================================================================
+  dagster-webserver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: sbir-analytics:prod
+    container_name: sbir-dagster-web-prod
+    environment:
+      <<: *common-environment
+    env_file:
+      - .env.prod
+    volumes:
+      - ./config:/app/config:ro
+      - dagster_data:/app/data
+      - dagster_logs:/app/logs
+      - dagster_reports:/app/reports
+    ports:
+      - "${DAGSTER_PORT:-3000}:3000"
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    healthcheck: *healthcheck-dagster
+    networks:
+      - sbir-network
+    restart: unless-stopped
+    <<: *resource-limits-dagster
+    command: ["dagster-webserver", "-h", "0.0.0.0", "-p", "3000"]
+
+  # =============================================================================
+  # Dagster Daemon Service (for schedules and sensors)
+  # =============================================================================
+  dagster-daemon:
+    image: sbir-analytics:prod
+    container_name: sbir-dagster-daemon-prod
+    environment:
+      <<: *common-environment
+    env_file:
+      - .env.prod
+    volumes:
+      - ./config:/app/config:ro
+      - dagster_data:/app/data
+      - dagster_logs:/app/logs
+      - dagster_reports:/app/reports
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      dagster-webserver:
+        condition: service_healthy
+    networks:
+      - sbir-network
+    restart: unless-stopped
+    <<: *resource-limits-dagster
+    command: ["sh", "/app/scripts/docker/entrypoint.sh", "dagster-daemon"]
+
+# =============================================================================
+# Named Volumes (Persistent Storage)
+# =============================================================================
+volumes:
+  neo4j_data:
+    driver: local
+  neo4j_logs:
+    driver: local
+  neo4j_import:
+    driver: local
+  dagster_data:
+    driver: local
+  dagster_logs:
+    driver: local
+  dagster_reports:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  sbir-network:
+    name: sbir-network-prod
+    driver: bridge
